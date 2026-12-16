@@ -48,6 +48,22 @@ public struct GrayImage: Sendable, Equatable {
         set { pixels[y * width + x] = newValue }
     }
 
+    /// 灰度低于阈值的像素（白底黑字图中的文字）的包围盒；没有墨迹时为 nil
+    public func inkBoundingBox(threshold: UInt8 = 128) -> PixelRect? {
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        for y in 0..<height {
+            let base = y * width
+            for x in 0..<width where pixels[base + x] < threshold {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= 0 else { return nil }
+        return PixelRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+    }
+
     public func cropped(to rect: PixelRect) -> GrayImage {
         let r = rect.clamped(width: width, height: height)
         var out = [UInt8]()

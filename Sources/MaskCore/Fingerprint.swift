@@ -3,8 +3,15 @@
 public enum DHash {
     /// - Parameter margin: 相邻格亮度差超过该值才记为 1，抑制近似均匀背景上的噪声翻转
     public static func compute(_ image: GrayImage, margin: Double = 2.0) -> UInt64 {
-        guard image.width > 0, image.height > 0 else { return 0 }
-        let cols = 9, rows = 8
+        bits(image, columns: 9, rows: 8, margin: margin).first ?? 0
+    }
+
+    /// 任意分辨率的差值哈希，共 (columns - 1) × rows 位，按 64 位打包。
+    public static func bits(_ image: GrayImage, columns cols: Int, rows: Int, margin: Double = 2.0) -> [UInt64] {
+        precondition(cols >= 2 && rows >= 1)
+        let total = (cols - 1) * rows
+        var words = [UInt64](repeating: 0, count: (total + 63) / 64)
+        guard image.width > 0, image.height > 0 else { return words }
         var cells = [Double](repeating: 0, count: cols * rows)
         for cy in 0..<rows {
             let y0 = cy * image.height / rows
@@ -22,21 +29,69 @@ public enum DHash {
                 cells[cy * cols + cx] = n > 0 ? Double(sum) / Double(n) : 0
             }
         }
-        var hash: UInt64 = 0
-        var bit: UInt64 = 0
+        var bit = 0
         for cy in 0..<rows {
             for cx in 0..<(cols - 1) {
                 if cells[cy * cols + cx + 1] - cells[cy * cols + cx] > margin {
-                    hash |= (1 << bit)
+                    words[bit / 64] |= (1 << UInt64(bit % 64))
                 }
                 bit += 1
             }
         }
-        return hash
+        return words
     }
 
     public static func distance(_ a: UInt64, _ b: UInt64) -> Int {
         (a ^ b).nonzeroBitCount
+    }
+
+    /// 长度不同视为不可比，返回 Int.max
+    public static func distance(_ a: [UInt64], _ b: [UInt64]) -> Int {
+        guard a.count == b.count else { return Int.max }
+        return zip(a, b).reduce(0) { $0 + ($1.0 ^ $1.1).nonzeroBitCount }
+    }
+}
+
+/// 名称图精确键：二值化后裁到墨迹包围盒，对尺寸与位图做 FNV-1a 哈希。
+/// 只有像素级一致才相等，因此作为缓存键时不会把两个不同名称混淆；
+/// 渲染差异（如选中态抗锯齿）只会造成漏命中，代价是多一次 OCR。
+public struct NameKey: Hashable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let hash: UInt64
+
+    /// - Returns: 名称区没有墨迹时为 nil
+    public init?(masked: GrayImage, threshold: UInt8 = 128) {
+        guard let box = masked.inkBoundingBox(threshold: threshold) else { return nil }
+        width = box.width
+        height = box.height
+        hash = Self.digest(masked, box: box, threshold: threshold)
+    }
+
+    static func digest(_ image: GrayImage, box: PixelRect, threshold: UInt8) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ byte: UInt8) {
+            h ^= UInt64(byte)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        for v in [box.width, box.height] {
+            for shift in stride(from: 0, to: 32, by: 8) { mix(UInt8(truncatingIfNeeded: v >> shift)) }
+        }
+        for y in box.y..<box.maxY {
+            var byte: UInt8 = 0
+            var n = 0
+            for x in box.x..<box.maxX {
+                byte = (byte << 1) | (image[x, y] < threshold ? 1 : 0)
+                n += 1
+                if n == 8 {
+                    mix(byte)
+                    byte = 0
+                    n = 0
+                }
+            }
+            if n > 0 { mix(byte << UInt8(8 - n)) }
+        }
+        return h
     }
 }
 
