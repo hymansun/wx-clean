@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import MaskCore
 import Vision
 
 public struct RecognizedText: Sendable {
@@ -44,5 +45,21 @@ public enum TextRecognizer {
             return RecognizedText(text: top.string, confidence: top.confidence, pixelRect: rect)
         }
         return (lines, millis)
+    }
+
+    /// 对 TextMask 输出的白底黑字名称图做 OCR，按横向顺序拼接；为空时返回 nil。
+    public static func recognizeName(_ masked: GrayImage) -> String? {
+        guard let image = ImageFiles.cgImage(from: masked), let result = try? recognize(image) else { return nil }
+        let text = result.lines.sorted { $0.pixelRect.minX < $1.pixelRect.minX }.map(\.text).joined()
+        return text.isEmpty ? nil : text
+    }
+
+    /// 用合成图触发一次识别，完成模型加载。返回耗时（毫秒）。
+    public static func warmUp() -> Double {
+        var img = GrayImage(width: 160, height: 40, fill: 255)
+        for y in 12..<28 { for x in stride(from: 20, to: 140, by: 9) { img[x, y] = 0; img[x + 1, y] = 0 } }
+        let start = DispatchTime.now().uptimeNanoseconds
+        _ = recognizeName(img)
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     }
 }

@@ -15,6 +15,11 @@ func value(of flag: String) -> String? {
 
 func has(_ flag: String) -> Bool { arguments.contains(flag) }
 
+/// 可重复出现的参数，如 --group A --group B
+func values(of flag: String) -> [String] {
+    arguments.indices.compactMap { i in arguments[i] == flag && i + 1 < arguments.count ? arguments[i + 1] : nil }
+}
+
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data(("错误：" + message + "\n").utf8))
     exit(1)
@@ -166,6 +171,11 @@ func usage() {
       ink <png> --x0 --x1 --bg [--thr] [--frac] [--min]        逐行内容区间
       pixel <png> --x --y [--w --h]                     区域灰度与 RGB 均值
       layout <png> [--scale 2] [--ocr] [--out png] [--dump 目录]   布局识别、标题 OCR、标注图
+      fpstats <png>...                                  行指纹与缓存键统计
+      templates <png>... --out <json>                   提取入口图标模板
+
+    实时原型（需屏幕录制权限，经 scripts/probe.sh 启动）：
+      live [--group 群名]... [--no-official] [--no-service] [--duration 秒] [--fps 15] [--debug] [--ax]
     """)
 }
 
@@ -181,6 +191,8 @@ case "ink": Analysis.ink()
 case "pixel": Analysis.pixel()
 case "layout": LayoutCommand.run()
 case "fpstats": FingerprintStats.run()
+case "templates": TemplatesCommand.run()
+case "live": LiveCommand.run()
 default: usage()
 }
 exit(0)

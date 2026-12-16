@@ -13,6 +13,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/wxprobe"
 cp "$ROOT/Resources/WXProbe-Info.plist" "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"
+for f in "$ROOT"/Resources/entry-templates-*.json; do
+  [ -f "$f" ] && cp "$f" "$APP/Contents/Resources/"
+done
 
 KC="$ROOT/.devsign/dev.keychain-db"
 if [ -n "${SIGN_IDENTITY:-}" ]; then
