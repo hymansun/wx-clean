@@ -10,11 +10,12 @@ struct ListLayoutTests {
         navWidthRange: 10...40, minListWidth: 60
     )
 
-    func makeImage(phase: Int, selectedRowTop: Int? = nil, avatars: Bool = true) -> GrayImage {
+    func makeImage(phase: Int, selectedRowTop: Int? = nil, avatars: Bool = true,
+                   navBackground: UInt8 = 226, listBackground: UInt8 = 238) -> GrayImage {
         var img = GrayImage(width: 200, height: 200, fill: 249)
         for y in 0..<200 {
-            for x in 0..<30 { img[x, y] = 226 }
-            for x in 30..<130 { img[x, y] = y < 20 ? 230 : 238 }
+            for x in 0..<30 { img[x, y] = navBackground }
+            for x in 30..<130 { img[x, y] = y < 20 ? 230 : listBackground }
         }
         if let t = selectedRowTop {
             for y in t..<min(200, t + 30) { for x in 30..<130 { img[x, y] = 151 } }
@@ -28,6 +29,25 @@ struct ListLayoutTests {
             }
         }
         return img
+    }
+
+    @Test("导航栏与列表反差低（列表背景半透明变暗）时仍能定位")
+    func lowContrastNavEdge() throws {
+        let layout = try #require(ListLayoutDetector.detect(makeImage(phase: 7, navBackground: 227, listBackground: 230), scale: 1, spec: spec))
+        #expect(layout.listRect.x == 30)
+        #expect(layout.listRect.maxX == 130)
+        #expect(layout.background == 230)
+        #expect(completeTops(layout) == [27, 57, 87, 117, 147])
+    }
+
+    @Test("找不到导航栏右缘时给出原因")
+    func failureReason() {
+        // 不画头像：合成头像占每行一半以上，会让头像列的中位数本身成为“边缘”
+        let result = ListLayoutDetector.analyze(makeImage(phase: 7, avatars: false, navBackground: 238, listBackground: 238), scale: 1, spec: spec)
+        guard case .failure(.navEdgeNotFound) = result else {
+            Issue.record("期望 navEdgeNotFound，实际 \(result)")
+            return
+        }
     }
 
     func completeTops(_ layout: ListLayout) -> [Int] {

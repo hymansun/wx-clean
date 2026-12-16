@@ -51,7 +51,8 @@ final class LivePipeline: @unchecked Sendable {
         let gray = frame.image.gray()
         var masks: [MaskRect] = []
         var listRect: PixelRect?
-        if let layout = ListLayoutDetector.detect(gray, scale: frame.scale) {
+        let analysis = ListLayoutDetector.analyze(gray, scale: frame.scale)
+        if case .success(let layout) = analysis {
             consecutiveFailures = 0
             listRect = layout.listRect
             capture?.roiX = layout.listRect.x..<layout.listRect.maxX
@@ -85,7 +86,7 @@ final class LivePipeline: @unchecked Sendable {
             layoutFailures += 1
             consecutiveFailures += 1
             capture?.roiX = nil
-            reportFailedFrame(gray, frame: frame)
+            if case .failure(let reason) = analysis { reportFailedFrame(gray, frame: frame, reason: reason) }
             // 偶发失败沿用上一次遮罩，连续失败才撤罩，避免拖动窗口时闪烁
             if consecutiveFailures < 4 {
                 let millis = (CACurrentMediaTime() - t0) * 1000
@@ -111,8 +112,8 @@ final class LivePipeline: @unchecked Sendable {
     }
 
     /// 记录布局失败，并保存前 3 帧灰度图供离线分析
-    private func reportFailedFrame(_ gray: GrayImage, frame: LiveFrame) {
-        print("[布局] t=\(elapsed(frame.capturedAt)) 识别失败（累计 \(layoutFailures) 帧，连续 \(consecutiveFailures)），帧 \(frame.fullWidth)×\(frame.fullHeight)px")
+    private func reportFailedFrame(_ gray: GrayImage, frame: LiveFrame, reason: ListLayoutDetector.Failure) {
+        print("[布局] t=\(elapsed(frame.capturedAt)) 识别失败（累计 \(layoutFailures) 帧，连续 \(consecutiveFailures)），帧 \(frame.fullWidth)×\(frame.fullHeight)px：\(reason)")
         guard savedFailures < 3, let cg = ImageFiles.cgImage(from: gray) else { return }
         savedFailures += 1
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("wxprobe-layout-fail-\(savedFailures).png")
@@ -274,6 +275,9 @@ final class OverlayController {
     private var pendingActivation: Double?
     private var tickCounter = 0
     private var lastMotion = 0.0
+    private var lastActivation = -1.0
+    private var lastOcclusionCheck = -1.0
+    private var occlusionDirty = true
     var onActiveChange: ((Bool) -> Void)?
     let meter = TickMeter()
     private var hideMillis: [Double] = []
@@ -319,8 +323,7 @@ final class OverlayController {
     func tick() {
         let t0 = CACurrentMediaTime()
         defer { meter.add(CACurrentMediaTime() - t0) }
-        let snap = WeChatLocator.snapshot(of: windowID)
-        guard let b = snap.bounds else {
+        guard let b = WeChatLocator.bounds(of: windowID) else {
             bounds = .null
             render()
             return
@@ -349,27 +352,34 @@ final class OverlayController {
             print("[窗口] 尺寸稳定在 \(Int(b.width))×\(Int(b.height))，重配采集")
             onResizeEnd?(b.size)
         }
-        // 只看遮罩矩形本身是否被盖住（标题栏上的微信小窗等不影响）；不在前台时遮罩隐藏，不必检查
-        let found = active
-            ? WeChatLocator.occluders(in: snap.above, intersecting: maskRectsGlobal(), excludingPID: getpid(),
-                                      maxLayer: Int(NSWindow.Level.floating.rawValue))
-            : []
-        let nowOccluded = !found.isEmpty
-        if active, nowOccluded != occluded {
-            if nowOccluded {
-                let desc = found.map { "pid=\($0.ownerPID) layer=\($0.layer) \(fmt($0.bounds))" }.joined(separator: "；")
-                print("[遮挡] 有 \(found.count) 个窗口压在会话列表上，撤罩：\(desc)")
-            } else {
-                print("[遮挡] 解除")
+        // 只看遮罩矩形本身是否被盖住（标题栏上的微信小窗等不影响）。完整窗口列表查询较贵：
+        // 平时 5 Hz；刚激活 0.5 s 内、遮罩更新后每次都查。不在前台时遮罩隐藏，不必检查。
+        if active, occlusionDirty || now - lastActivation < 0.5 || now - lastOcclusionCheck >= 0.2 {
+            lastOcclusionCheck = now
+            occlusionDirty = false
+            let rects = maskRectsGlobal()
+            let found = rects.isEmpty ? [] : WeChatLocator.occluders(
+                in: WeChatLocator.windowsAbove(windowID), intersecting: rects,
+                excludingPID: getpid(), maxLayer: Int(NSWindow.Level.floating.rawValue))
+            let nowOccluded = !found.isEmpty
+            if nowOccluded != occluded {
+                if nowOccluded {
+                    let desc = found.map { "pid=\($0.ownerPID) layer=\($0.layer) \(fmt($0.bounds))" }.joined(separator: "；")
+                    print("[遮挡] 有 \(found.count) 个窗口压在会话列表上，撤罩：\(desc)")
+                } else {
+                    print("[遮挡] 解除")
+                }
+                occluded = nowOccluded
             }
-            occluded = nowOccluded
         }
         render()
     }
 
     func apply(_ update: MaskUpdate) {
         latest = update
-        if let t = pendingResizeEnd, !bounds.isNull, sizeMatches(update) {
+        occlusionDirty = true
+        // 只有布局识别成功的更新才算“遮罩恢复”（连续失败时发出的空更新不算）
+        if let t = pendingResizeEnd, !bounds.isNull, update.listRect != nil, sizeMatches(update) {
             let millis = (CACurrentMediaTime() - t) * 1000
             resizeMillis.append(millis)
             print(String(format: "[窗口] 尺寸稳定后遮罩恢复 %.1f ms", millis))
@@ -385,7 +395,8 @@ final class OverlayController {
         if isActive {
             activations += 1
             pendingActivation = t
-            lastMotion = CACurrentMediaTime()  // 激活后 0.5 s 内按 30 Hz 轮询，尽快确认遮挡解除
+            lastMotion = CACurrentMediaTime()  // 激活后 0.5 s 内按 30 Hz 轮询并每次查遮挡，尽快确认遮挡解除
+            lastActivation = lastMotion
             tick()  // 立即重查位置与遮挡，再决定是否显示
             if panel.isVisible { immediateShows += 1 }
         } else {

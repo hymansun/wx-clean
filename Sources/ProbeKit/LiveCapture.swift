@@ -171,7 +171,8 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         onStop?(error)
     }
 
-    /// 会话列表区抽样校验和（隔行、每 3 列取 1 个像素，FNV-1a）。用于跳过内容未变的帧，无需拷贝。
+    /// 会话列表区抽样校验和（每 4 行、每 4 列取 1 个像素，即 2 pt 网格，FNV-1a）。用于跳过内容未变的帧，无需拷贝。
+    /// 会话重排、新增角标都会让头像与名称区大面积变化，2 pt 网格足以发现。
     static func checksum(_ pixelBuffer: CVPixelBuffer, xRange: Range<Int>) -> UInt64 {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -183,9 +184,9 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         hash = (hash ^ UInt64(width)) &* 0x0000_0100_0000_01b3
         hash = (hash ^ UInt64(height)) &* 0x0000_0100_0000_01b3
-        for y in stride(from: 0, to: height, by: 2) {
+        for y in stride(from: 0, to: height, by: 4) {
             let row = (base + y * bytesPerRow).assumingMemoryBound(to: UInt32.self)
-            for x in stride(from: xs.lowerBound, to: xs.upperBound, by: 3) {
+            for x in stride(from: xs.lowerBound, to: xs.upperBound, by: 4) {
                 hash = (hash ^ UInt64(row[x])) &* 0x0000_0100_0000_01b3
             }
         }

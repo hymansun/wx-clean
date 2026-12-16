@@ -88,12 +88,38 @@ public enum ListLayoutDetector {
     /// - 行背景：逐行取右侧留白条中位数（选中行为绿色时仍可正确判断头像）
     /// - 行相位：头像块中心对行高取模后的中位数
     /// - Returns: 无法可靠定位时返回 nil，调用方应撤罩
+    /// 布局识别失败的原因（诊断用）
+    public enum Failure: Error, Sendable, Equatable, CustomStringConvertible {
+        case imageTooSmall(width: Int, height: Int)
+        case navEdgeNotFound(navBackground: UInt8, scanned: [UInt8])
+        case listTooNarrow
+        case listRightEdgeNotFound(background: UInt8, scanned: [UInt8])
+        case avatarColumnInvalid
+        case noAvatarBlocks(candidateHeights: [Int], avatarPx: Int)
+
+        public var description: String {
+            switch self {
+            case let .imageTooSmall(w, h): return "图像太小 \(w)×\(h)"
+            case let .navEdgeNotFound(bg, scanned): return "找不到导航栏右缘（导航背景 \(bg)，扫描区中位数每 4 列：\(scanned)）"
+            case .listTooNarrow: return "列表太窄"
+            case let .listRightEdgeNotFound(bg, scanned): return "找不到列表右缘（列表背景 \(bg)，扫描区中位数每 8 列：\(scanned)）"
+            case .avatarColumnInvalid: return "头像列无效"
+            case let .noAvatarBlocks(hs, a): return "没有头像块（候选块高度 \(hs)，期望 \(Int(0.55 * Double(a)))–\(Int(1.25 * Double(a)))）"
+            }
+        }
+    }
+
     public static func detect(_ image: GrayImage, scale s: Double, spec: LayoutSpec = .wechat4_1) -> ListLayout? {
+        try? analyze(image, scale: s, spec: spec).get()
+    }
+
+    /// 与 detect 相同，失败时给出原因
+    public static func analyze(_ image: GrayImage, scale s: Double, spec: LayoutSpec = .wechat4_1) -> Result<ListLayout, Failure> {
         let w = image.width, h = image.height
         func px(_ pt: Double) -> Int { Int((pt * s).rounded()) }
         let headerBottom = px(spec.headerHeight)
         let rowH = spec.rowHeight * s
-        guard w > 0, h > 0, s > 0, headerBottom + Int(rowH) < h else { return nil }
+        guard w > 0, h > 0, s > 0, headerBottom + Int(rowH) < h else { return .failure(.imageTooSmall(width: w, height: h)) }
 
         let medians = LuminanceProfile.columnMedians(image, rows: headerBottom..<h)
 
@@ -102,18 +128,25 @@ public enum ListLayoutDetector {
         let navBg = median(Array(medians[navProbe]))
         let navMin = px(spec.navWidthRange.lowerBound)
         let navMax = min(w, px(spec.navWidthRange.upperBound))
-        guard let listX0 = firstStableChange(medians, from: navMin, to: navMax, reference: navBg, minDelta: 3, length: max(2, px(4))) else {
-            return nil
+        // 列表背景半透明、随背后内容变化，与导航栏的反差可低至 3 级（实测 227 vs 230）：
+        // 常规阈值与低阈值 + 更长连续宽度各找一次，取靠左者：低反差时常规阈值会越过真正的边缘落到头像列上
+        let strictX0 = firstStableChange(medians, from: navMin, to: navMax, reference: navBg, minDelta: 3, length: max(2, px(4)))
+        let looseX0 = firstStableChange(medians, from: navMin, to: navMax, reference: navBg, minDelta: 1, length: max(4, px(8)))
+        guard let listX0 = [strictX0, looseX0].compactMap({ $0 }).min() else {
+            let scanned = navMin < navMax ? stride(from: navMin, to: navMax, by: 4).map { medians[$0] } : []
+            return .failure(.navEdgeNotFound(navBackground: navBg, scanned: scanned))
         }
 
         // 2. 列表背景：列表左缘与头像之间的留白
         let bgEnd = listX0 + max(2, px(spec.avatarInsetX) - 2)
-        guard bgEnd <= w else { return nil }
+        guard bgEnd <= w else { return .failure(.listTooNarrow) }
         let background = median(Array(medians[(listX0 + 1)..<bgEnd]))
 
         // 3. 列表右缘：中位数持续偏离列表背景处
         guard let listX1 = firstStableChange(medians, from: listX0 + px(spec.minListWidth), to: w, reference: background, minDelta: 3, length: max(2, px(8))) else {
-            return nil
+            let from = min(w, listX0 + px(spec.minListWidth))
+            let scanned = from < w ? stride(from: from, to: w, by: 8).map { medians[$0] } : []
+            return .failure(.listRightEdgeNotFound(background: background, scanned: scanned))
         }
         let listRect = PixelRect(x: listX0, y: headerBottom, width: listX1 - listX0, height: h - headerBottom)
 
@@ -130,7 +163,7 @@ public enum ListLayoutDetector {
         // 5. 头像块
         let ax0 = listX0 + px(spec.avatarInsetX)
         let ax1 = min(listX1, ax0 + px(spec.avatarSize))
-        guard ax1 > ax0 else { return nil }
+        guard ax1 > ax0 else { return .failure(.avatarColumnInvalid) }
         var ink = [Double](repeating: 0, count: h)
         for y in headerBottom..<h {
             let bg = Int(lineBg[y])
@@ -139,12 +172,15 @@ public enum ListLayoutDetector {
             ink[y] = Double(n) / Double(ax1 - ax0)
         }
         let avatarPx = Double(px(spec.avatarSize))
-        let blocks = merge(LuminanceProfile.spans(ink, where: { $0 > 0.15 }, minLength: 2), maxGap: px(3))
+        let candidates = merge(LuminanceProfile.spans(ink, where: { $0 > 0.15 }, minLength: 2), maxGap: px(3))
+        let blocks = candidates
             .filter { b in
                 Double(b.count) >= 0.55 * avatarPx && Double(b.count) <= 1.25 * avatarPx
                     && b.lowerBound > headerBottom && b.upperBound < h
             }
-        guard let first = blocks.first else { return nil }
+        guard let first = blocks.first else {
+            return .failure(.noAvatarBlocks(candidateHeights: candidates.prefix(16).map(\.count), avatarPx: Int(avatarPx)))
+        }
 
         // 6. 行相位（循环中位数：以第一块为参照，其余块的偏差折回 ±rowH/2 后取中位数）
         func rawPhase(_ b: Range<Int>) -> Double { Double(b.lowerBound + b.upperBound) / 2 - Double(headerBottom) - rowH / 2 }
@@ -180,7 +216,7 @@ public enum ListLayoutDetector {
             }
             top += rowH
         }
-        return ListLayout(scale: s, listRect: listRect, background: background, phase: phase, backgroundStripX: stripX, rows: rows)
+        return .success(ListLayout(scale: s, listRect: listRect, background: background, phase: phase, backgroundStripX: stripX, rows: rows))
     }
 
     // MARK: - 工具

@@ -17,7 +17,11 @@ enum LayoutCommand {
         let rgb = ImageFiles.rgbImage(from: cg)
         let gray = rgb.gray()
         let t1 = DispatchTime.now().uptimeNanoseconds
-        guard let layout = ListLayoutDetector.detect(gray, scale: scale) else { fail("未能识别会话列表布局") }
+        let layout: ListLayout
+        switch ListLayoutDetector.analyze(gray, scale: scale) {
+        case .success(let l): layout = l
+        case .failure(let reason): fail("未能识别会话列表布局：\(reason)")
+        }
         let t2 = DispatchTime.now().uptimeNanoseconds
 
         print("列表区 \(r(layout.listRect))  背景灰度 \(layout.background)  相位 \(String(format: "%.1f", layout.phase))px  行数 \(layout.rows.count)")
