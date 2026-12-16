@@ -22,7 +22,11 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public struct Stats: Sendable {
         public var received = 0
         public var notComplete = 0
+        public var paused = 0
+        /// dirtyRects 不与会话列表相交
         public var listUnchanged = 0
+        /// 会话列表区抽样校验和未变
+        public var contentUnchanged = 0
         public var delivered = 0
 
         public init() {}
@@ -31,7 +35,14 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public let queue = DispatchQueue(label: "wxmask.capture", qos: .userInteractive)
     /// 仅在 queue 上读写
     public private(set) var stats = Stats()
+    /// 前几帧的 dirtyRects，用于诊断（仅在 queue 上读写）
+    public private(set) var dirtySamples: [String] = []
+    /// 会话列表的像素横向范围，由识别管线在 queue 上更新；nil 时用整个裁剪宽度
+    public var roiX: Range<Int>?
     public var onStop: ((Error) -> Void)?
+
+    private var paused = false
+    private var lastChecksum: UInt64?
 
     private let cropWidthPoints: Double
     private let handler: (LiveFrame) -> Void
@@ -62,6 +73,14 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public func resize(to size: CGSize) async {
         guard let s = stream else { return }
         try? await s.updateConfiguration(Self.configuration(size: size, scale: scale, fps: fps))
+    }
+
+    /// 暂停期间丢弃所有帧（如窗口正在改变尺寸）
+    public func setPaused(_ value: Bool) {
+        queue.async {
+            self.paused = value
+            self.lastChecksum = nil
+        }
     }
 
     public func stop() async {
@@ -96,16 +115,32 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             stats.notComplete += 1
             return
         }
+        if paused {
+            stats.paused += 1
+            return
+        }
         guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
         let fullWidth = CVPixelBufferGetWidth(pixelBuffer)
         let fullHeight = CVPixelBufferGetHeight(pixelBuffer)
         let cropWidth = min(fullWidth, Int(cropWidthPoints * Double(scale)))
+        let region = (roiX ?? 0..<cropWidth).clamped(to: 0..<cropWidth)
         let dirty = (info[.dirtyRects] as? [NSDictionary] ?? []).compactMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+        if dirtySamples.count < 6 {
+            dirtySamples.append(dirty.isEmpty ? "（空）" : dirty.prefix(4).map {
+                "(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))×\(Int($0.height)))"
+            }.joined(separator: " ") + (dirty.count > 4 ? " …共 \(dirty.count) 个" : ""))
+        }
         // 空的 dirtyRects 视为整帧变化
-        if !dirty.isEmpty, !dirty.contains(where: { $0.minX < CGFloat(cropWidth) }) {
+        if !dirty.isEmpty, !dirty.contains(where: { $0.maxX > CGFloat(region.lowerBound) && $0.minX < CGFloat(region.upperBound) }) {
             stats.listUnchanged += 1
             return
         }
+        let sum = Self.checksum(pixelBuffer, xRange: region)
+        if sum == lastChecksum {
+            stats.contentUnchanged += 1
+            return
+        }
+        lastChecksum = sum
         guard let image = Self.copyRGBA(pixelBuffer, width: cropWidth) else { return }
         stats.delivered += 1
         handler(LiveFrame(image: image, fullWidth: fullWidth, fullHeight: fullHeight, scale: Double(scale), capturedAt: CACurrentMediaTime()))
@@ -113,6 +148,27 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         onStop?(error)
+    }
+
+    /// 会话列表区抽样校验和（隔行、每 3 列取 1 个像素，FNV-1a）。用于跳过内容未变的帧，无需拷贝。
+    static func checksum(_ pixelBuffer: CVPixelBuffer, xRange: Range<Int>) -> UInt64 {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return 0 }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let xs = xRange.clamped(to: 0..<width)
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        hash = (hash ^ UInt64(width)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64(height)) &* 0x0000_0100_0000_01b3
+        for y in stride(from: 0, to: height, by: 2) {
+            let row = (base + y * bytesPerRow).assumingMemoryBound(to: UInt32.self)
+            for x in stride(from: xs.lowerBound, to: xs.upperBound, by: 3) {
+                hash = (hash ^ UInt64(row[x])) &* 0x0000_0100_0000_01b3
+            }
+        }
+        return hash
     }
 
     /// BGRA 像素缓冲 → RGBA，只拷贝左侧 width 列

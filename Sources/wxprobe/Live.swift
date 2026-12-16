@@ -32,7 +32,9 @@ final class LivePipeline: @unchecked Sendable {
     private var windowOCR = 0, windowHits = 0
     private var totalOCR = 0, totalHits = 0, layoutFailures = 0
     private var lastReport = CACurrentMediaTime()
+    private var lastCPU = processCPUSeconds()
     private var lastLabels: [String] = []
+    private var printedDirty = false
 
     init(config: MaskConfig, templates: EntryTemplates) {
         self.config = config
@@ -47,6 +49,7 @@ final class LivePipeline: @unchecked Sendable {
         var listRect: PixelRect?
         if let layout = ListLayoutDetector.detect(gray, scale: frame.scale) {
             listRect = layout.listRect
+            capture?.roiX = layout.listRect.x..<layout.listRect.maxX
             let rules = ActiveRules(config: config, now: Date())
             var recognitions: [RowRecognition] = []
             for row in layout.rows where row.isRecognizable {
@@ -70,6 +73,7 @@ final class LivePipeline: @unchecked Sendable {
             masks = MaskPlanner.plan(recognitions, rules: rules)
         } else {
             layoutFailures += 1
+            capture?.roiX = nil
         }
         let millis = (CACurrentMediaTime() - t0) * 1000
         windowMillis.append(millis)
@@ -83,7 +87,7 @@ final class LivePipeline: @unchecked Sendable {
         seq += 1
         onMasks?(MaskUpdate(seq: seq, masks: masks, listRect: listRect, frameWidth: frame.fullWidth,
                             frameHeight: frame.fullHeight, scale: frame.scale, capturedAt: frame.capturedAt))
-        if CACurrentMediaTime() - lastReport >= 5 { report() }
+        reportIfDue()
     }
 
     func label(_ mask: MaskRect) -> String {
@@ -97,22 +101,45 @@ final class LivePipeline: @unchecked Sendable {
 
     func elapsed(_ t: Double) -> String { String(format: "%.1fs", t - startedAt) }
 
-    private func report() {
+    func report() {
+        let now = CACurrentMediaTime()
+        let cpu = processCPUSeconds()
+        let cpuPercent = (cpu - lastCPU) / max(0.001, now - lastReport) * 100
         let s = capture?.stats ?? LiveCapture.Stats()
-        print("[统计] t=\(elapsed(CACurrentMediaTime())) 采集累计 收到 \(s.received)、非完整 \(s.notComplete)、列表无变化 \(s.listUnchanged)、处理 \(s.delivered)；"
-              + "近 5 秒处理 \(windowMillis.count) 帧 \(percentiles(windowMillis))，OCR \(windowOCR) 次，缓存命中 \(windowHits)")
+        if !printedDirty, let samples = capture?.dirtySamples, !samples.isEmpty {
+            print("[诊断] 前几帧 dirtyRects：" + samples.joined(separator: " | "))
+            printedDirty = true
+        }
+        print("[统计] t=\(elapsed(now)) CPU \(String(format: "%.1f%%", cpuPercent))；采集累计 收到 \(s.received)、非完整 \(s.notComplete)、暂停 \(s.paused)、"
+              + "列表无脏区 \(s.listUnchanged)、内容未变 \(s.contentUnchanged)、处理 \(s.delivered)；"
+              + "近期处理 \(windowMillis.count) 帧 \(percentiles(windowMillis))，OCR \(windowOCR) 次，缓存命中 \(windowHits)")
         totalOCR += windowOCR
         totalHits += windowHits
         windowMillis.removeAll()
         windowOCR = 0
         windowHits = 0
-        lastReport = CACurrentMediaTime()
+        lastReport = now
+        lastCPU = cpu
+    }
+
+    /// 采集队列上的定时报告（内容未变时 process 不会被调用）
+    func reportIfDue() {
+        if CACurrentMediaTime() - lastReport >= 5 { report() }
     }
 
     func summary() {
         report()
         print("[汇总] 识别管线：处理 \(allMillis.count) 帧 \(percentiles(allMillis))；OCR \(totalOCR) 次，缓存命中 \(totalHits)，缓存条目 \(cache.count)，布局失败 \(layoutFailures) 帧")
     }
+}
+
+/// 本进程累计 CPU 时间（用户态 + 内核态，秒）
+func processCPUSeconds() -> Double {
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1e6
+    let system = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1e6
+    return user + system
 }
 
 func percentiles(_ values: [Double]) -> String {
@@ -166,8 +193,14 @@ final class OverlayController {
     let maskView = MaskView(frame: .zero)
     let windowID: CGWindowID
     let debug: Bool
-    var onResize: ((CGSize) -> Void)?
+    var onResizeBegin: (() -> Void)?
+    var onResizeEnd: ((CGSize) -> Void)?
 
+    private var resizing = false
+    private var lastSizeChange = 0.0
+    private var pendingResizeEnd: Double?
+    private var resizeMillis: [Double] = []
+    private var resizes = 0
     private var latest: MaskUpdate?
     private var shownSeq = -1
     private var shownSize = CGSize.zero
@@ -204,11 +237,28 @@ final class OverlayController {
             render()
             return
         }
+        let now = CACurrentMediaTime()
         if !bounds.isNull {
-            if b.size != bounds.size { onResize?(b.size) }
-            if b.origin != bounds.origin { moves += 1 }
+            if b.size != bounds.size {
+                if !resizing {
+                    resizing = true
+                    resizes += 1
+                    pendingResizeEnd = nil
+                    print("[窗口] 开始改变尺寸，撤罩并暂停识别")
+                    onResizeBegin?()
+                }
+                lastSizeChange = now
+            } else if b.origin != bounds.origin {
+                moves += 1
+            }
         }
         bounds = b
+        if resizing, now - lastSizeChange > 0.25 {
+            resizing = false
+            pendingResizeEnd = now
+            print("[窗口] 尺寸稳定在 \(Int(b.width))×\(Int(b.height))，重配采集")
+            onResizeEnd?(b.size)
+        }
         let area = listRectGlobal() ?? b
         let found = WeChatLocator.occluders(above: windowID, intersecting: area, excludingPID: getpid(),
                                             maxLayer: Int(NSWindow.Level.floating.rawValue))
@@ -232,6 +282,12 @@ final class OverlayController {
             showMillis.append(millis)
             print(String(format: "[前台] 激活后首个新帧就位 %.1f ms", millis))
             pendingActivation = nil
+        }
+        if let t = pendingResizeEnd, !bounds.isNull, sizeMatches(update) {
+            let millis = (CACurrentMediaTime() - t) * 1000
+            resizeMillis.append(millis)
+            print(String(format: "[窗口] 尺寸稳定后遮罩恢复 %.1f ms", millis))
+            pendingResizeEnd = nil
         }
         render()
     }
@@ -269,7 +325,7 @@ final class OverlayController {
     }
 
     private func render() {
-        guard active, !occluded, !bounds.isNull, let u = latest, sizeMatches(u) else {
+        guard active, !occluded, !resizing, !bounds.isNull, let u = latest, sizeMatches(u) else {
             if panel.isVisible { panel.orderOut(nil) }
             return
         }
@@ -295,6 +351,7 @@ final class OverlayController {
         print("[汇总] 前台切换：激活 \(activations) 次（其中沿用后台结果立即显示 \(immediateShows) 次），失去前台 \(deactivations) 次")
         print("[汇总] 失去前台通知→撤罩：\(percentiles(hideMillis))")
         print("[汇总] 激活通知→首个新帧就位：\(percentiles(showMillis))")
+        print("[汇总] 改变尺寸 \(resizes) 次，尺寸稳定→遮罩恢复：\(percentiles(resizeMillis))")
         print("[汇总] 窗口移动检测 \(moves) 次；AX 通知：\(axEvents.isEmpty ? "无" : axEvents.map { "\($0.key)×\($0.value)" }.sorted().joined(separator: " "))")
     }
 }
@@ -351,7 +408,6 @@ enum LiveCommand {
         print("微信 pid=\(inst.pid) 版本 \(inst.version ?? "?")（门控：\(VersionGate.default.status(for: inst.version).rawValue)） 主窗口 id=\(win.windowID) \(fmt(win.bounds))")
         print("规则：入口 \(entries.map(\.displayName).sorted().joined(separator: "、"))；群 \(groups.isEmpty ? "（无）" : groups.joined(separator: "、"))；模板 公众号 \(templates.officialAccounts.count) / 服务号 \(templates.serviceAccounts.count)")
         print("运行 \(Int(duration)) 秒，\(fps) fps，\(debug ? "调试模式（半透明红色）" : "正式模式（背景色）")")
-        print(String(format: "OCR 预热 %.1f ms", TextRecognizer.warmUp()))
 
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -365,11 +421,21 @@ enum LiveCommand {
             DispatchQueue.main.async { MainActor.assumeIsolated { controller.apply(update) } }
         }
         capture.onStop = { error in print("[采集] 已停止：\(error)") }
-        controller.onResize = { size in
-            print("[窗口] 尺寸变为 \(Int(size.width))×\(Int(size.height))，重配采集")
-            Task { await capture.resize(to: size) }
+        controller.onResizeBegin = { capture.setPaused(true) }
+        controller.onResizeEnd = { size in
+            Task {
+                await capture.resize(to: size)
+                capture.setPaused(false)
+            }
         }
         retained = [controller, pipeline, capture]
+
+        // 预热在采集队列上进行，不阻塞主线程；预热完成前到达的帧会被排队或丢弃
+        let launchedAt = CACurrentMediaTime()
+        capture.queue.async {
+            let warm = TextRecognizer.warmUp()
+            print(String(format: "[初始化] OCR 预热 %.1f ms（启动后 %.1f s 可用）", warm, CACurrentMediaTime() - launchedAt))
+        }
 
         let nc = NSWorkspace.shared.notificationCenter
         tokens.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
@@ -394,6 +460,10 @@ enum LiveCommand {
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { _ in MainActor.assumeIsolated { controller.tick() } }
         RunLoop.main.add(timer, forMode: .common)
         retained.append(timer)
+        // 内容未变时管线不会被调用，统计由定时器驱动
+        let reportTimer = Timer(timeInterval: 1, repeats: true) { _ in capture.queue.async { pipeline.reportIfDue() } }
+        RunLoop.main.add(reportTimer, forMode: .common)
+        retained.append(reportTimer)
 
         if has("--ax") { print(AXWatcher.attach(pid: pid, controller: controller)) }
 
