@@ -34,17 +34,34 @@ public enum ImageFiles {
         return image
     }
 
-    /// 转为 8 位灰度。位图上下文的内存首行即图像顶行，因此结果为左上原点。
-    public static func grayImage(from image: CGImage) -> GrayImage {
+    /// 转为 RGBA。位图上下文的内存首行即图像顶行，因此结果为左上原点。
+    public static func rgbImage(from image: CGImage) -> RGBImage {
         let w = image.width, h = image.height
-        var buffer = [UInt8](repeating: 0, count: w * h)
+        var buffer = [UInt8](repeating: 0, count: w * h * 4)
         buffer.withUnsafeMutableBytes { raw in
             guard let ctx = CGContext(
-                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return }
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         }
-        return GrayImage(width: w, height: h, pixels: buffer)
+        return RGBImage(width: w, height: h, pixels: buffer)
+    }
+
+    /// 灰度统一由 RGBImage.gray()（BT.601）得到，保证与 TextMask 的亮度口径一致。
+    public static func grayImage(from image: CGImage) -> GrayImage {
+        rgbImage(from: image).gray()
+    }
+
+    /// 灰度图转 CGImage，供 Vision 使用。
+    public static func cgImage(from gray: GrayImage) -> CGImage? {
+        guard gray.width > 0, gray.height > 0,
+              let provider = CGDataProvider(data: Data(gray.pixels) as CFData)
+        else { return nil }
+        return CGImage(
+            width: gray.width, height: gray.height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: gray.width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
     }
 }

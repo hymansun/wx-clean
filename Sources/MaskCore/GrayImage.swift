@@ -15,6 +15,10 @@ public struct PixelRect: Hashable, Sendable {
     public var maxX: Int { x + width }
     public var maxY: Int { y + height }
 
+    public func contains(_ other: PixelRect) -> Bool {
+        other.x >= x && other.y >= y && other.maxX <= maxX && other.maxY <= maxY
+    }
+
     public func clamped(width w: Int, height h: Int) -> PixelRect {
         let x0 = max(0, min(x, w)), y0 = max(0, min(y, h))
         let x1 = max(x0, min(maxX, w)), y1 = max(y0, min(maxY, h))

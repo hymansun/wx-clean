@@ -159,6 +159,13 @@ func usage() {
       request-permissions     发起屏幕录制与辅助功能授权
       snap [--out 目录] [--count N] [--interval 秒]   采集微信主窗口为 PNG（仅本地保存）
       ocr <png> [--x0 --x1 --y0 --y1 像素] [--fast] [--runs N]   OCR 指定区域并计时
+
+    离线分析（无需权限）：
+      crop <png> --x --y --w --h --out <png>           裁剪
+      profile <png> --axis x|y [--from --to] [--tol] [--min]   亮度剖面分段
+      ink <png> --x0 --x1 --bg [--thr] [--frac] [--min]        逐行内容区间
+      pixel <png> --x --y [--w --h]                     区域灰度与 RGB 均值
+      layout <png> [--scale 2] [--ocr] [--out png] [--dump 目录]   布局识别、标题 OCR、标注图
     """)
 }
 
@@ -168,6 +175,12 @@ case "windows": runWindows()
 case "request-permissions": runRequestPermissions()
 case "snap": await runSnap()
 case "ocr": runOCR()
+case "crop": Analysis.crop()
+case "profile": Analysis.profile()
+case "ink": Analysis.ink()
+case "pixel": Analysis.pixel()
+case "layout": LayoutCommand.run()
+case "fpstats": FingerprintStats.run()
 default: usage()
 }
 exit(0)
