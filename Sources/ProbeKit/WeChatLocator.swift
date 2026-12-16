@@ -60,6 +60,21 @@ public enum WeChatLocator {
         return info.bounds
     }
 
+    /// 一次查询同时取回指定窗口的位置和压在它上面的窗口（IncludingWindow 与 OnScreenAboveWindow 组合）。
+    /// 窗口不在屏时 bounds 为 nil。
+    public static func snapshot(of windowID: CGWindowID) -> (bounds: CGRect?, above: [WindowInfo]) {
+        let all = list([.optionOnScreenAboveWindow, .optionIncludingWindow, .excludeDesktopElements], relativeTo: windowID)
+        let me = all.first { $0.windowID == windowID }
+        return (me.flatMap { $0.isOnScreen ? $0.bounds : nil }, all.filter { $0.windowID != windowID })
+    }
+
+    /// 从 snapshot 的 above 中筛出需要避让的窗口：与任一给定矩形相交、层级不高于 maxLayer。
+    public static func occluders(in above: [WindowInfo], intersecting rects: [CGRect], excludingPID: pid_t, maxLayer: Int) -> [WindowInfo] {
+        above.filter { w in
+            w.ownerPID != excludingPID && w.layer <= maxLayer && w.alpha > 0.01 && rects.contains { w.bounds.intersects($0) }
+        }
+    }
+
     /// 在 z 序上位于指定窗口之上、与给定区域相交、且层级不高于 maxLayer 的窗口。
     /// 层级更高的窗口（菜单、Dock、菜单栏等）本来就画在遮罩之上，不需要避让。
     public static func occluders(above windowID: CGWindowID, intersecting rect: CGRect, excludingPID: pid_t, maxLayer: Int) -> [WindowInfo] {

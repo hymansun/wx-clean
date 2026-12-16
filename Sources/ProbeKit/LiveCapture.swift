@@ -28,6 +28,8 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         /// 会话列表区抽样校验和未变
         public var contentUnchanged = 0
         public var delivered = 0
+        /// 采集回调累计耗时（秒），不含识别管线
+        public var callbackSeconds = 0.0
 
         public init() {}
     }
@@ -49,6 +51,10 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private var stream: SCStream?
     private var scale: CGFloat = 2
     private var fps = 15
+    private var size = CGSize.zero
+
+    /// 当前采集帧率（诊断用）
+    public var frameRate: Int { fps }
 
     public init(cropWidthPoints: Double, handler: @escaping (LiveFrame) -> Void) {
         self.cropWidthPoints = cropWidthPoints
@@ -63,6 +69,7 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let filter = SCContentFilter(desktopIndependentWindow: window)
         scale = CGFloat(filter.pointPixelScale)
         self.fps = fps
+        size = window.frame.size
         let s = SCStream(filter: filter, configuration: Self.configuration(size: window.frame.size, scale: scale, fps: fps), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
@@ -71,6 +78,15 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     /// 窗口尺寸变化后重配输出尺寸
     public func resize(to size: CGSize) async {
+        self.size = size
+        guard let s = stream else { return }
+        try? await s.updateConfiguration(Self.configuration(size: size, scale: scale, fps: fps))
+    }
+
+    /// 切换采集帧率（微信前台/后台）
+    public func setFrameRate(_ value: Int) async {
+        guard value != fps else { return }
+        fps = value
         guard let s = stream else { return }
         try? await s.updateConfiguration(Self.configuration(size: size, scale: scale, fps: fps))
     }
@@ -106,6 +122,9 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         stats.received += 1
+        let t0 = CACurrentMediaTime()
+        var handlerSeconds = 0.0
+        defer { stats.callbackSeconds += CACurrentMediaTime() - t0 - handlerSeconds }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let info = attachments.first,
               let rawStatus = info[.status] as? Int,
@@ -143,7 +162,9 @@ public final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         lastChecksum = sum
         guard let image = Self.copyRGBA(pixelBuffer, width: cropWidth) else { return }
         stats.delivered += 1
-        handler(LiveFrame(image: image, fullWidth: fullWidth, fullHeight: fullHeight, scale: Double(scale), capturedAt: CACurrentMediaTime()))
+        let h0 = CACurrentMediaTime()
+        handler(LiveFrame(image: image, fullWidth: fullWidth, fullHeight: fullHeight, scale: Double(scale), capturedAt: h0))
+        handlerSeconds = CACurrentMediaTime() - h0
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
