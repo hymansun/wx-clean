@@ -16,18 +16,21 @@ public struct LayoutSpec: Sendable, Equatable {
     /// 导航栏宽度的合理范围
     public var navWidthRange: ClosedRange<Double>
     public var minListWidth: Double
+    /// 置顶区与普通区之间「折叠置顶聊天」栏的高度，比普通行矮，会让上下两段的行错位
+    public var foldBarHeight: Double
 
     public init(
         headerHeight: Double = 52,
         rowHeight: Double = 65,
         avatarInsetX: Double = 12,
         avatarSize: Double = 36,
-        nameInsetX: Double = 58,
+        nameInsetX: Double = 57,
         nameRightMargin: Double = 41,
         titleBandTop: Double = 13,
         titleBandBottom: Double = 34,
         navWidthRange: ClosedRange<Double> = 40...100,
-        minListWidth: Double = 200
+        minListWidth: Double = 200,
+        foldBarHeight: Double = 48
     ) {
         self.headerHeight = headerHeight
         self.rowHeight = rowHeight
@@ -39,6 +42,7 @@ public struct LayoutSpec: Sendable, Equatable {
         self.titleBandBottom = titleBandBottom
         self.navWidthRange = navWidthRange
         self.minListWidth = minListWidth
+        self.foldBarHeight = foldBarHeight
     }
 
     /// 微信 4.1.13 实测（2026-12-16，scale 2）
@@ -56,7 +60,18 @@ public struct ListRow: Sendable, Equatable {
     /// 头像和标题区都完整可见，可以做识别。行顶或行底被裁掉几个像素不影响。
     public let isRecognizable: Bool
 
+    public init(index: Int, frame: PixelRect, visible: PixelRect, avatar: PixelRect, title: PixelRect, isRecognizable: Bool) {
+        self.index = index
+        self.frame = frame
+        self.visible = visible
+        self.avatar = avatar
+        self.title = title
+        self.isRecognizable = isRecognizable
+    }
+
     public var isComplete: Bool { visible == frame }
+    /// 标题完整可见，可以做 OCR（头像可以被裁）
+    public var isTitleVisible: Bool { visible.contains(title) }
 }
 
 public struct ListLayout: Sendable, Equatable {
@@ -128,22 +143,33 @@ public enum ListLayoutDetector {
         let navBg = median(Array(medians[navProbe]))
         let navMin = px(spec.navWidthRange.lowerBound)
         let navMax = min(w, px(spec.navWidthRange.upperBound))
-        // 列表背景半透明、随背后内容变化，与导航栏的反差可低至 3 级（实测 227 vs 230）：
+        // 置顶会话的背景（230）比普通会话（238）深，与导航栏（227）只差 3 级：
         // 常规阈值与低阈值 + 更长连续宽度各找一次，取靠左者：低反差时常规阈值会越过真正的边缘落到头像列上
         let strictX0 = firstStableChange(medians, from: navMin, to: navMax, reference: navBg, minDelta: 3, length: max(2, px(4)))
         let looseX0 = firstStableChange(medians, from: navMin, to: navMax, reference: navBg, minDelta: 1, length: max(4, px(8)))
-        guard let listX0 = [strictX0, looseX0].compactMap({ $0 }).min() else {
+        guard let edgeX0 = [strictX0, looseX0].compactMap({ $0 }).min() else {
             let scanned = navMin < navMax ? stride(from: navMin, to: navMax, by: 4).map { medians[$0] } : []
             return .failure(.navEdgeNotFound(navBackground: navBg, scanned: scanned))
         }
 
         // 2. 列表背景：列表左缘与头像之间的留白
-        let bgEnd = listX0 + max(2, px(spec.avatarInsetX) - 2)
+        let bgEnd = edgeX0 + max(2, px(spec.avatarInsetX) - 2)
         guard bgEnd <= w else { return .failure(.listTooNarrow) }
-        let background = median(Array(medians[(listX0 + 1)..<bgEnd]))
+        let background = median(Array(medians[(edgeX0 + 1)..<bgEnd]))
+        // 置顶、普通、选中行背景各不相同，单一背景色不能代表整列：以每行左侧留白为该行参照色
+        let gutter = (edgeX0 + (bgEnd - edgeX0) / 2)..<bgEnd
+        let sampledRows = stride(from: headerBottom, to: h, by: 2).map { y in
+            (y: y, background: Int(median(gutter.map { image[$0, y] })))
+        }
+        /// 该列与所在行背景不同的行是否过半
+        func leavesBackground(_ x: Int, tolerance: Int) -> Bool {
+            sampledRows.reduce(0) { $0 + (abs(Int(image[x, $1.y]) - $1.background) > tolerance ? 1 : 0) } * 2 > sampledRows.count
+        }
+        // 边缘有 1–2 列过渡色，推进到真正的列表背景，避免头像区随阈值不同偏移 1–2 px
+        let listX0 = (edgeX0..<min(bgEnd, edgeX0 + px(3))).first { !leavesBackground($0, tolerance: 1) } ?? edgeX0
 
-        // 3. 列表右缘：中位数持续偏离列表背景处
-        guard let listX1 = firstStableChange(medians, from: listX0 + px(spec.minListWidth), to: w, reference: background, minDelta: 3, length: max(2, px(8))) else {
+        // 3. 列表右缘：连续多列都偏离各行背景处
+        guard let listX1 = firstRun(from: listX0 + px(spec.minListWidth), to: w, length: max(2, px(8)), where: { leavesBackground($0, tolerance: 3) }) else {
             let from = min(w, listX0 + px(spec.minListWidth))
             let scanned = from < w ? stride(from: from, to: w, by: 8).map { medians[$0] } : []
             return .failure(.listRightEdgeNotFound(background: background, scanned: scanned))
@@ -178,20 +204,15 @@ public enum ListLayoutDetector {
                 Double(b.count) >= 0.55 * avatarPx && Double(b.count) <= 1.25 * avatarPx
                     && b.lowerBound > headerBottom && b.upperBound < h
             }
-        guard let first = blocks.first else {
+        guard !blocks.isEmpty else {
             return .failure(.noAvatarBlocks(candidateHeights: candidates.prefix(16).map(\.count), avatarPx: Int(avatarPx)))
         }
 
-        // 6. 行相位（循环中位数：以第一块为参照，其余块的偏差折回 ±rowH/2 后取中位数）
-        func rawPhase(_ b: Range<Int>) -> Double { Double(b.lowerBound + b.upperBound) / 2 - Double(headerBottom) - rowH / 2 }
-        let reference = rawPhase(first)
-        let deviations = blocks.map { b -> Double in
-            var d = (rawPhase(b) - reference).truncatingRemainder(dividingBy: rowH)
-            if d > rowH / 2 { d -= rowH }
-            if d < -rowH / 2 { d += rowH }
-            return d
-        }
-        var phase = (reference + median(deviations)).truncatingRemainder(dividingBy: rowH)
+        // 6. 行相位。列表中间有「折叠置顶聊天」栏时，上下两段相位不同，分别计算
+        let centers = blocks.map { Double($0.lowerBound + $0.upperBound) / 2 }
+        let sections = splitSections(centers, rowHeight: rowH, barHeight: spec.foldBarHeight * s, tolerance: 2 * s)
+        let tops = rowTops(sections, rowHeight: rowH, barHeight: spec.foldBarHeight * s, from: Double(headerBottom), to: Double(h))
+        var phase = (sections[sections.count - 1].top - Double(headerBottom)).truncatingRemainder(dividingBy: rowH)
         if phase < 0 { phase += rowH }
 
         // 7. 生成行
@@ -199,8 +220,7 @@ public enum ListLayoutDetector {
         let nameX1 = max(nameX0 + 1, listX1 - px(spec.nameRightMargin))
         let titleH = px(spec.titleBandBottom - spec.titleBandTop)
         var rows: [ListRow] = []
-        var top = Double(headerBottom) + phase - rowH
-        while top < Double(h) {
+        for top in tops {
             let frame = PixelRect(x: listX0, y: Int(top.rounded()), width: listX1 - listX0, height: Int(rowH.rounded()))
             if frame.maxY > headerBottom {
                 let avatar = PixelRect(x: ax0, y: Int((top + rowH / 2 - avatarPx / 2).rounded()), width: ax1 - ax0, height: Int(avatarPx))
@@ -214,12 +234,74 @@ public enum ListLayoutDetector {
                     isRecognizable: listRect.contains(avatar) && listRect.contains(title)
                 ))
             }
-            top += rowH
         }
         return .success(ListLayout(scale: s, listRect: listRect, background: background, phase: phase, backgroundStripX: stripX, rows: rows))
     }
 
+    // MARK: - 行分段
+
+    /// 相位一致的一段行：top 为段内某一行的行顶，lastTop 为段内最后一个头像所在行的行顶
+    struct Section: Equatable {
+        let top: Double
+        let lastTop: Double
+    }
+
+    /// 以循环中位数求相位，返回首行行顶与相位一致的头像数
+    static func fit(_ centers: ArraySlice<Double>, rowHeight: Double, tolerance: Double) -> (top: Double, inliers: Int) {
+        guard let reference = centers.first else { return (0, 0) }
+        func fold(_ v: Double) -> Double { v - (v / rowHeight).rounded() * rowHeight }
+        let deviations = centers.map { fold($0 - reference) }
+        let shift = median(deviations)
+        return (reference + shift - rowHeight / 2, deviations.filter { abs(fold($0 - shift)) <= tolerance }.count)
+    }
+
+    /// 只有两段的相位差正好等于折叠栏造成的错位、且能解释更多头像时才分段；单个头像定位不准不会触发。
+    static func splitSections(_ centers: [Double], rowHeight: Double, barHeight: Double, tolerance: Double) -> [Section] {
+        func section(_ part: ArraySlice<Double>, top: Double) -> Section {
+            let last = part.last ?? 0
+            return Section(top: top, lastTop: top + ((last - rowHeight / 2 - top) / rowHeight).rounded() * rowHeight)
+        }
+        let whole = fit(centers[...], rowHeight: rowHeight, tolerance: tolerance)
+        var bestInliers = whole.inliers
+        var best = [section(centers[...], top: whole.top)]
+        for k in centers.indices.dropFirst() {
+            let upper = fit(centers[..<k], rowHeight: rowHeight, tolerance: tolerance)
+            let lower = fit(centers[k...], rowHeight: rowHeight, tolerance: tolerance)
+            let offset = lower.top - upper.top - barHeight
+            let error = abs(offset - (offset / rowHeight).rounded() * rowHeight)
+            guard error <= tolerance, upper.inliers + lower.inliers > bestInliers else { continue }
+            bestInliers = upper.inliers + lower.inliers
+            best = [section(centers[..<k], top: upper.top), section(centers[k...], top: lower.top)]
+        }
+        return best
+    }
+
+    /// 展开为所有行顶（含上下残行）。两段之间没有检测到头像的行归下段。
+    static func rowTops(_ sections: [Section], rowHeight: Double, barHeight: Double, from: Double, to: Double) -> [Double] {
+        var tops: [Double] = []
+        for (i, section) in sections.enumerated() {
+            let lower = i == 0 ? from - rowHeight : sections[i - 1].lastTop + rowHeight + barHeight - rowHeight / 4
+            let upper = i == sections.count - 1 ? to : section.lastTop + rowHeight / 2
+            var top = section.top - ((section.top - lower) / rowHeight).rounded(.down) * rowHeight
+            while top < upper {
+                tops.append(top)
+                top += rowHeight
+            }
+        }
+        return tops
+    }
+
     // MARK: - 工具
+
+    /// 首个连续 length 个都满足条件的起点
+    static func firstRun(from: Int, to: Int, length: Int, where matches: (Int) -> Bool) -> Int? {
+        var count = 0
+        for x in max(0, from)..<max(0, from, to) {
+            count = matches(x) ? count + 1 : 0
+            if count == length { return x - length + 1 }
+        }
+        return nil
+    }
 
     static func firstStableChange(_ values: [UInt8], from: Int, to: Int, reference: UInt8, minDelta: Int, length: Int) -> Int? {
         var x = max(0, from)

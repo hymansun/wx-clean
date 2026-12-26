@@ -192,6 +192,7 @@ case "pixel": Analysis.pixel()
 case "layout": LayoutCommand.run()
 case "fpstats": FingerprintStats.run()
 case "templates": TemplatesCommand.run()
+case "partialstats": PartialStats.run()
 case "live": LiveCommand.run()
 default: usage()
 }

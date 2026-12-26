@@ -62,6 +62,17 @@ public struct RGBImage: Sendable, Equatable {
         return GrayImage(width: width, height: height, pixels: out)
     }
 
+    public func cropped(to rect: PixelRect) -> RGBImage {
+        let r = rect.clamped(width: width, height: height)
+        var out = [UInt8]()
+        out.reserveCapacity(r.width * r.height * 4)
+        for row in r.y..<r.maxY {
+            let start = (row * width + r.x) * 4
+            out.append(contentsOf: pixels[start..<(start + r.width * 4)])
+        }
+        return RGBImage(width: r.width, height: r.height, pixels: out)
+    }
+
     /// 区域内逐通道中位数。用于取行背景色，对少量文字和图标不敏感。
     public func medianColor(in rect: PixelRect) -> RGB? {
         let r = rect.clamped(width: width, height: height)
@@ -88,29 +99,58 @@ public struct RGBImage: Sendable, Equatable {
 
 /// OCR 前的文字提取：输出白底黑字灰度图。
 public enum TextMask {
-    /// 只保留“低彩度且与背景亮度差足够大”的像素（黑字或选中行的白字）；
-    /// emoji、名称后的蓝色图标、红点等彩色像素和背景一律置白。
+    /// 1. 像素级：只保留“低彩度且与背景亮度差足够大”的像素（黑字或选中行的白字）。
+    /// 2. 字段级（以空白列分隔的连续列）：
+    ///    - 最大对比度不足的整段丢弃：右侧时间（「昨天 22:15」「星期四」）是浅色字。
+    ///      普通行用 minPeakContrast；选中行（彩色背景）时间最高 95、群名约 121–135，
+    ///      改用满对比度的 minPeakFractionOnColor；
+    ///    - 彩色像素占比高的整段丢弃：emoji 的灰色描边彩度不足，单靠像素级过滤会残留成假字。
     public static func render(
         _ image: RGBImage,
         rect: PixelRect,
         background: RGB,
         maxChroma: Int = 48,
-        minContrast: Double = 40
+        minContrast: Double = 40,
+        minPeakContrast: Double = 80,
+        minPeakFractionOnColor: Double = 0.8,
+        maxColoredFraction: Double = 0.3
     ) -> GrayImage {
         let r = rect.clamped(width: image.width, height: image.height)
         let bgLuma = background.luminance
         let fullContrast = max(bgLuma, 255 - bgLuma, 1)
+        let textLevel: Double = background.chroma > maxChroma || bgLuma < 128 ? 255 : 0
+        let requiredPeak = background.chroma > maxChroma ? fullContrast * minPeakFractionOnColor : minPeakContrast
         var out = [UInt8](repeating: 255, count: r.width * r.height)
+        var inkCount = [Int](repeating: 0, count: r.width)
+        var coloredCount = [Int](repeating: 0, count: r.width)
+        var peak = [Double](repeating: 0, count: r.width)
         for y in 0..<r.height {
             for x in 0..<r.width {
                 let c = image[r.x + x, r.y + y]
-                guard c.chroma <= maxChroma else { continue }
                 let contrast = abs(c.luminance - bgLuma)
-                guard contrast >= minContrast else { continue }
-                let darkness = min(1, contrast / fullContrast)
-                out[y * r.width + x] = UInt8((255 * (1 - darkness)).rounded())
+                let colored = isColored(c, background: background, textLevel: textLevel)
+                if colored { coloredCount[x] += 1 }
+                if colored || contrast >= minContrast { inkCount[x] += 1 }
+                guard c.chroma <= maxChroma, contrast >= minContrast else { continue }
+                peak[x] = max(peak[x], contrast)
+                out[y * r.width + x] = UInt8((255 * (1 - min(1, contrast / fullContrast))).rounded())
             }
         }
+        for run in LuminanceProfile.spans(inkCount.map(Double.init), where: { $0 > 0 }) {
+            let ink = inkCount[run].reduce(0, +), colored = coloredCount[run].reduce(0, +)
+            let isEmoji = Double(colored) > maxColoredFraction * Double(ink)
+            guard isEmoji || (peak[run].max() ?? 0) < requiredPeak else { continue }
+            for y in 0..<r.height { for x in run { out[y * r.width + x] = 255 } }
+        }
         return GrayImage(width: r.width, height: r.height, pixels: out)
+    }
+
+    /// 文字及其抗锯齿边缘都落在“背景色—文字色”连线上；明显偏离连线的是彩色内容。
+    static func isColored(_ c: RGB, background b: RGB, textLevel: Double) -> Bool {
+        let d = [textLevel - Double(b.r), textLevel - Double(b.g), textLevel - Double(b.b)]
+        let v = [Double(c.r) - Double(b.r), Double(c.g) - Double(b.g), Double(c.b) - Double(b.b)]
+        let length = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        let t = length > 0 ? min(1, max(0, (v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / length)) : 0
+        return max(abs(v[0] - t * d[0]), abs(v[1] - t * d[1]), abs(v[2] - t * d[2])) > 24
     }
 }

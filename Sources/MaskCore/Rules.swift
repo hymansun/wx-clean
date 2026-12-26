@@ -93,6 +93,13 @@ public struct ActiveRules: Sendable {
 
     public var isEmpty: Bool { entries.isEmpty && groupsByKey.isEmpty }
 
+    public func isActive(_ target: MaskTarget) -> Bool {
+        switch target {
+        case .entry(let kind): return entries.contains(kind)
+        case .group(let id): return groupsByKey.values.contains { $0.contains(id) }
+        }
+    }
+
     /// - Parameters:
     ///   - name: 会话名区域的 OCR 结果
     ///   - entryIcon: 头像与入口图标模板的匹配结果；nil 表示不是入口图标

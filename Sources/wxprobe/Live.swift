@@ -36,6 +36,8 @@ final class LivePipeline: @unchecked Sendable {
     private var lastLabels: [String] = []
     private var printedDirty = false
     private var printedRows = false
+    private var avatars = AvatarMemory()
+    private var savedEmpty = 0
     private var consecutiveFailures = 0, savedFailures = 0
     private var lastCallbackSeconds = 0.0
     var tickMeter: TickMeter?
@@ -58,9 +60,14 @@ final class LivePipeline: @unchecked Sendable {
             capture?.roiX = layout.listRect.x..<layout.listRect.maxX
             let rules = ActiveRules(config: config, now: Date())
             var recognitions: [RowRecognition] = []
-            for row in layout.rows where row.isRecognizable {
+            for row in layout.rows where row.visible.height > 0 {
                 let bg = frame.image.medianColor(in: layout.backgroundStrip(for: row))
                     ?? RGB(layout.background, layout.background, layout.background)
+                guard row.isTitleVisible else {
+                    recognitions.append(RowRecognition(row: row, name: nil, entry: nil, background: bg,
+                                                       remembered: avatars.match(image: frame.image, row: row)))
+                    continue
+                }
                 let masked = RowFingerprinter.nameImage(frame.image, row: row, background: bg)
                 var name: String?
                 if let key = NameKey(masked: masked) {
@@ -73,7 +80,18 @@ final class LivePipeline: @unchecked Sendable {
                         windowOCR += 1
                     }
                 }
-                let entry = templates.classify(DHash.compute(RowFingerprinter.avatarImage(gray, row: row)))
+                // 头像被裁时图标模板不可用：先用记住的头像判断入口，没有记录时暂按名称判定，头像完整露出后再校验
+                let entry = row.isRecognizable
+                    ? templates.classify(DHash.compute(RowFingerprinter.avatarImage(gray, row: row)))
+                    : avatars.match(image: frame.image, row: row).compactMap { target -> EntryKind? in
+                        if case .entry(let kind) = target { return kind }
+                        return nil
+                    }.first ?? EntryKind.allCases.first { kind in
+                        name.map(NameNormalizer.matchKey) == NameNormalizer.matchKey(kind.displayName)
+                    }
+                if row.isRecognizable, let name {
+                    avatars.remember(rules.match(name: name, entryIcon: entry), image: frame.image, row: row)
+                }
                 recognitions.append(RowRecognition(row: row, name: name, entry: entry, background: bg))
             }
             masks = MaskPlanner.plan(recognitions, rules: rules)
@@ -101,6 +119,16 @@ final class LivePipeline: @unchecked Sendable {
         allMillis.append(millis)
 
         let labels = masks.map(label)
+        if labels.isEmpty, !lastLabels.isEmpty, listRect != nil, savedEmpty < 5, let cg = ImageFiles.cgImage(from: gray) {
+            savedEmpty += 1
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("wxprobe-empty-\(savedEmpty).png")
+            do {
+                try ImageFiles.writePNG(cg, to: url)
+                print("[诊断] 遮罩变为 0 行，已保存画面 → \(url.path)")
+            } catch {
+                print("[诊断] 保存画面出错：\(error)")
+            }
+        }
         if labels != lastLabels {
             print("[遮罩] t=\(elapsed(frame.capturedAt)) 共 \(labels.count) 行：\(labels.isEmpty ? "（无）" : labels.joined(separator: "、"))")
             lastLabels = labels
@@ -187,7 +215,7 @@ func percentiles(_ values: [Double]) -> String {
     guard !values.isEmpty else { return "—" }
     let s = values.sorted()
     func p(_ q: Double) -> Double { s[min(s.count - 1, Int(Double(s.count - 1) * q + 0.5))] }
-    return String(format: "p50 %.1f / p95 %.1f / max %.1f ms", p(0.5), p(0.95), s.last ?? 0)
+    return String(format: "%d 次 p50 %.1f / p95 %.1f / max %.1f ms", s.count, p(0.5), p(0.95), s.last ?? 0)
 }
 
 /// 主线程窗口轮询的耗时累计，供采集队列上的报告读取
@@ -590,11 +618,34 @@ enum LiveCommand {
                 finish(pipeline: pipeline, capture: capture, controller: controller, code: 1)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
-            MainActor.assumeIsolated { finish(pipeline: pipeline, capture: capture, controller: controller) }
+        // 遮罩只在微信处于前台时显示，因此从微信首次处于前台起计时；一直未激活则到时退出
+        var countdownStarted = false
+        func startCountdown() {
+            guard !countdownStarted else { return }
+            countdownStarted = true
+            print("[计时] 微信已在前台，开始 \(Int(duration)) 秒倒计时")
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+                MainActor.assumeIsolated { finish(pipeline: pipeline, capture: capture, controller: controller) }
+            }
+        }
+        if initiallyActive { startCountdown() } else { print("[计时] 等待微信切到前台（最多 \(Int(activationWait)) 秒）") }
+        tokens.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier == pid else { return }
+            MainActor.assumeIsolated { startCountdown() }
+        })
+        DispatchQueue.main.asyncAfter(deadline: .now() + activationWait) {
+            MainActor.assumeIsolated {
+                guard !countdownStarted else { return }
+                print("[计时] 微信一直未切到前台，结束")
+                finish(pipeline: pipeline, capture: capture, controller: controller)
+            }
         }
         app.run()
     }
+
+    /// 等待微信首次切到前台的最长秒数
+    static let activationWait = 300.0
 
     static func finish(pipeline: LivePipeline, capture: LiveCapture, controller: OverlayController, code: Int32 = 0) {
         guard !finished else { return }
@@ -606,7 +657,7 @@ enum LiveCommand {
     }
 
     static func loadTemplates() -> EntryTemplates {
-        guard let url = Bundle.main.url(forResource: "entry-templates-4.1.13", withExtension: "json"),
+        guard let url = Bundle.main.url(forResource: "entry-templates", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let t = try? JSONDecoder().decode(EntryTemplates.self, from: data)
         else {

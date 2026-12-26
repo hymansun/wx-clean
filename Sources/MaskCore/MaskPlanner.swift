@@ -5,12 +5,15 @@ public struct RowRecognition: Sendable, Equatable {
     public let name: String?
     public let entry: EntryKind?
     public let background: RGB
+    /// 标题不可见时，由头像比对得到的目标
+    public let remembered: Set<MaskTarget>
 
-    public init(row: ListRow, name: String?, entry: EntryKind?, background: RGB) {
+    public init(row: ListRow, name: String?, entry: EntryKind?, background: RGB, remembered: Set<MaskTarget> = []) {
         self.row = row
         self.name = name
         self.entry = entry
         self.background = background
+        self.remembered = remembered
     }
 }
 
@@ -26,8 +29,8 @@ public enum MaskPlanner {
     public static func plan(_ recognitions: [RowRecognition], rules: ActiveRules) -> [MaskRect] {
         guard !rules.isEmpty else { return [] }
         return recognitions.compactMap { r in
-            guard let name = r.name, r.row.visible.width > 0, r.row.visible.height > 0 else { return nil }
-            let hits = rules.match(name: name, entryIcon: r.entry)
+            guard r.row.visible.width > 0, r.row.visible.height > 0 else { return nil }
+            let hits = r.name.map { rules.match(name: $0, entryIcon: r.entry) } ?? r.remembered.filter(rules.isActive)
             guard !hits.isEmpty else { return nil }
             return MaskRect(rect: r.row.visible, color: r.background, targets: hits)
         }

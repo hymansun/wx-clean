@@ -31,7 +31,7 @@ struct ListLayoutTests {
         return img
     }
 
-    @Test("导航栏与列表反差低（列表背景半透明变暗）时仍能定位")
+    @Test("导航栏与列表反差低（可见区以置顶会话为主）时仍能定位")
     func lowContrastNavEdge() throws {
         let layout = try #require(ListLayoutDetector.detect(makeImage(phase: 7, navBackground: 227, listBackground: 230), scale: 1, spec: spec))
         #expect(layout.listRect.x == 30)
@@ -115,6 +115,45 @@ struct ListLayoutTests {
         #expect(ListLayoutDetector.detect(makeImage(phase: 7, avatars: false), scale: 1, spec: spec) == nil)
     }
 
+    @Test("置顶区与普通区各占约一半时，列表左右缘不偏移")
+    func mixedBackgrounds() throws {
+        var img = makeImage(phase: 7, navBackground: 226, listBackground: 238)
+        for y in 20..<107 { for x in 30..<130 where img[x, y] == 238 { img[x, y] = 230 } }
+        // 普通区少量文字，使这些列的中位数落到置顶区背景
+        for y in 112..<120 { for x in 80..<120 { img[x, y] = 25 } }
+        let layout = try #require(ListLayoutDetector.detect(img, scale: 1, spec: spec))
+        #expect(layout.listRect.x == 30)
+        #expect(layout.listRect.maxX == 130)
+        #expect(completeTops(layout) == [27, 57, 87, 117, 147])
+    }
+
+    /// 「折叠置顶聊天」栏高 22：上段行顶 27、57，栏 87..<109，下段行顶 109、139、169
+    func makeFolded() -> GrayImage {
+        var img = makeImage(phase: 7, avatars: false)
+        for top in [27, 57, 109, 139, 169] {
+            for y in (top + 7)..<(top + 23) { for x in 34..<50 { img[x, y] = 60 } }
+        }
+        return img
+    }
+
+    @Test("折叠栏上下两段分别对齐")
+    func foldBar() throws {
+        var folded = spec
+        folded.foldBarHeight = 22
+        let layout = try #require(ListLayoutDetector.detect(makeFolded(), scale: 1, spec: folded))
+        #expect(layout.rows.map(\.frame.y) == [-3, 27, 57, 109, 139, 169, 199])
+    }
+
+    @Test("个别头像定位不准时不误分段")
+    func outlierDoesNotSplit() throws {
+        var img = makeImage(phase: 7)
+        for y in 94..<100 { for x in 34..<50 { img[x, y] = 238 } }   // 行 87 的头像缺上半
+        var folded = spec
+        folded.foldBarHeight = 22
+        let layout = try #require(ListLayoutDetector.detect(img, scale: 1, spec: folded))
+        #expect(completeTops(layout) == [27, 57, 87, 117, 147])
+    }
+
     @Test("图像过小时返回 nil")
     func tooSmall() {
         #expect(ListLayoutDetector.detect(GrayImage(width: 10, height: 10, fill: 0), scale: 1, spec: spec) == nil)
@@ -136,15 +175,37 @@ struct TextMaskTests {
 
     @Test("普通行：黑字保留，彩色 emoji、蓝色图标、红点去除")
     func normalRow() {
-        var img = RGBImage(width: 4, height: 1, fill: listBg)
+        var img = RGBImage(width: 6, height: 1, fill: listBg)
         img[0, 0] = RGB(25, 25, 25)      // 黑字
-        img[1, 0] = RGB(230, 50, 50)     // 红点
-        img[2, 0] = RGB(70, 140, 230)    // 蓝色气泡图标
-        let out = TextMask.render(img, rect: PixelRect(x: 0, y: 0, width: 4, height: 1), background: listBg)
+        img[2, 0] = RGB(230, 50, 50)     // 红点
+        img[4, 0] = RGB(70, 140, 230)    // 蓝色气泡图标
+        let out = TextMask.render(img, rect: PixelRect(x: 0, y: 0, width: 6, height: 1), background: listBg)
         #expect(out[0, 0] < 40)
-        #expect(out[1, 0] == 255)
-        #expect(out[2, 0] == 255)
-        #expect(out[3, 0] == 255)
+        for x in 1..<6 { #expect(out[x, 0] == 255) }
+    }
+
+    @Test("右侧浅色时间整段去除，普通行与选中行都适用")
+    func timeRemoved() {
+        for (bg, name, time) in [(listBg, RGB(25, 25, 25), RGB(165, 165, 167)), (green, RGB(255, 255, 255), RGB(192, 228, 212))] {
+            var img = RGBImage(width: 8, height: 2, fill: bg)
+            img[0, 0] = name
+            img[5, 0] = time
+            img[6, 1] = time
+            let out = TextMask.render(img, rect: PixelRect(x: 0, y: 0, width: 8, height: 2), background: bg)
+            #expect(out[0, 0] < 40)
+            #expect(out[5, 0] == 255 && out[6, 1] == 255)
+        }
+    }
+
+    @Test("emoji 的低彩度描边随整段一起去除")
+    func emojiEdgeRemoved() {
+        var img = RGBImage(width: 7, height: 3, fill: listBg)
+        for y in 0..<3 { for x in 0..<4 { img[x, y] = RGB(97, 124, 180) } }
+        img[0, 1] = RGB(100, 115, 135)   // 彩度 35，像素级过滤会当成文字
+        img[6, 1] = RGB(25, 25, 25)
+        let out = TextMask.render(img, rect: PixelRect(x: 0, y: 0, width: 7, height: 3), background: listBg)
+        #expect(out[0, 1] == 255)
+        #expect(out[6, 1] < 40)
     }
 
     @Test("选中行：绿底白字转为白底黑字")

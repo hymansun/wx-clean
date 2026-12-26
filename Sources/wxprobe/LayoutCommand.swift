@@ -34,7 +34,7 @@ enum LayoutCommand {
         for row in layout.rows {
             var line = String(format: "#%02d ", row.index) + "\(r(row.frame)) \(row.isComplete ? "完整" : "部分")"
             line += row.isRecognizable ? " 可识别" : ""
-            if has("--ocr"), row.isRecognizable {
+            if has("--ocr"), row.isTitleVisible {
                 let bg = rgb.medianColor(in: layout.backgroundStrip(for: row)) ?? RGB(layout.background, layout.background, layout.background)
                 let masked = TextMask.render(rgb, rect: row.title, background: bg)
                 if let dir = dumpDir, let img = ImageFiles.cgImage(from: masked) {
