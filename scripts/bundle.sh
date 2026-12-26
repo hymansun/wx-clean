@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# 构建并组装 build/WXProbe.app。
+# 用法：bundle.sh [probe|app]。probe（默认）→ build/WXProbe.app；app → build/WXClean.app。
 # 签名优先级：环境变量 SIGN_IDENTITY → 项目开发钥匙串（scripts/devsign-setup.sh 生成）→ ad-hoc。
 # ad-hoc 签名每次重建都会变，系统会视为新应用，需要重新授予屏幕录制权限。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-swift build -c release --product wxprobe
-BIN="$(swift build -c release --show-bin-path)/wxprobe"
-APP="$ROOT/build/WXProbe.app"
-BUNDLE_ID=com.slhmac.wechatmask.probe
+case "${1:-probe}" in
+  probe) PRODUCT=wxprobe; NAME=WXProbe; BUNDLE_ID=com.slhmac.wechatmask.probe ;;
+  app) PRODUCT=WXClean; NAME=WXClean; BUNDLE_ID=com.slhmac.wxclean ;;
+  *) echo "用法：bundle.sh [probe|app]" >&2; exit 1 ;;
+esac
+swift build -c release --product "$PRODUCT"
+BIN="$(swift build -c release --show-bin-path)/$PRODUCT"
+APP="$ROOT/build/$NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp "$BIN" "$APP/Contents/MacOS/wxprobe"
-cp "$ROOT/Resources/WXProbe-Info.plist" "$APP/Contents/Info.plist"
+cp "$BIN" "$APP/Contents/MacOS/$PRODUCT"
+cp "$ROOT/Resources/$NAME-Info.plist" "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
 for f in "$ROOT"/Resources/entry-templates*.json; do
   [ -f "$f" ] && cp "$f" "$APP/Contents/Resources/"

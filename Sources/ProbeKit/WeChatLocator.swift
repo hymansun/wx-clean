@@ -47,6 +47,16 @@ public enum WeChatLocator {
         return list(options, relativeTo: kCGNullWindowID).filter { $0.ownerPID == pid }
     }
 
+    /// 可能是主窗口的窗口，最可能的在前：标题为“微信”的优先，其次按面积。
+    public static func mainWindowCandidates(pid: pid_t) -> [WindowInfo] {
+        func score(_ w: WindowInfo) -> (Int, CGFloat) {
+            (["微信", "WeChat", "Weixin"].contains(w.title ?? "") ? 1 : 0, w.bounds.width * w.bounds.height)
+        }
+        return windows(pid: pid, onScreenOnly: true)
+            .filter { $0.layer == 0 && $0.bounds.width >= 500 && $0.bounds.height >= 400 && $0.alpha > 0 }
+            .sorted { score($0) > score($1) }
+    }
+
     /// 主窗口启发式：layer 0、在屏、不小于 600×400 点、面积最大（V1 已验证）。
     public static func mainWindow(pid: pid_t) -> WindowInfo? {
         windows(pid: pid, onScreenOnly: true)
@@ -58,6 +68,10 @@ public enum WeChatLocator {
     public static func bounds(of windowID: CGWindowID) -> CGRect? {
         guard let info = list(.optionIncludingWindow, relativeTo: windowID).first, info.isOnScreen else { return nil }
         return info.bounds
+    }
+
+    public static func owner(of windowID: CGWindowID) -> pid_t? {
+        list(.optionIncludingWindow, relativeTo: windowID).first?.ownerPID
     }
 
     /// z 序上位于指定窗口之上的在屏窗口。会列出菜单栏图标等所有上层窗口，查询较贵，不宜高频调用。

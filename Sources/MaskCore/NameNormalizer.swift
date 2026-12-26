@@ -24,8 +24,12 @@ public enum NameNormalizer {
 
     /// 匹配键：在 displayKey 基础上去掉全部空白。
     /// 原因：OCR 对中文之间的空格输出不稳定（阶段 0 发现项，待写回需求文档）。
+    /// 末尾的点统一为三个：被截断的名称以省略号结尾，OCR 读成几个点不固定。
     public static func matchKey(_ raw: String) -> String {
-        String(displayKey(raw).filter { !$0.isWhitespace })
+        let key = String(displayKey(raw).filter { !$0.isWhitespace })
+        guard key.hasSuffix(".") else { return key }
+        let body = String(key.reversed().drop { $0 == "." }.reversed())
+        return body.isEmpty ? key : body + "..."
     }
 
     /// 判断一个字素簇是否为 emoji（含数字键帽、ZWJ 组合、旗帜、肤色修饰）。

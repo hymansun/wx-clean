@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "wxprobe", targets: ["wxprobe"]),
+        .executable(name: "WXClean", targets: ["WXClean"]),
     ],
     targets: [
         // 纯逻辑：不依赖 AppKit / ScreenCaptureKit / Vision，可完整单测
@@ -14,6 +15,8 @@ let package = Package(
         .target(name: "ProbeKit", dependencies: ["MaskCore"]),
         // 阶段 0 探针命令行
         .executableTarget(name: "wxprobe", dependencies: ["MaskCore", "ProbeKit"]),
+        // 菜单栏应用
+        .executableTarget(name: "WXClean", dependencies: ["MaskCore", "ProbeKit"]),
         .testTarget(name: "MaskCoreTests", dependencies: ["MaskCore"]),
     ],
     swiftLanguageModes: [.v5]
